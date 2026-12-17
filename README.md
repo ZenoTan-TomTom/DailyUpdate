@@ -17,6 +17,8 @@ Optionally, a macOS job shows a pop-up every workday at 10:00 that stays on scre
 - Writes each line as `    • **Status** · [KEY](url) — summary ([#PR](url))`, using real non-breaking
   spaces and a `•` so Slack keeps the indent.
 
+![The 10:00 pop-up](docs/popup.png)
+
 ## Requirements
 
 - macOS, `python3` (the system one is fine), the GitHub CLI `gh` logged in (`gh auth status`).
