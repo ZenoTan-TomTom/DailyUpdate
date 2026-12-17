@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Build the daily management update from your Jira and GitHub activity, no AI involved.
+
+Usage:
+  daily-update                     window = since 10:00 on the previous workday
+  daily-update --since "2026-12-16 10:20"
+  daily-update --no-copy           do not put the text on the clipboard
+  daily-update --debug             show why each ticket/PR was kept or dropped
+
+Needs: gh (logged in) and JIRA_USER_EMAIL, JIRA_API_TOKEN, JIRA_BASE_URL, DAILY_UPDATE_GH_ORG in the environment.
+The update is printed and copied to the clipboard; paste it into today's reminder thread.
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+NBSP = "\u00a0"
+BULLET = NBSP * 4 + "\u2022 "
+SUBLINE = NBSP * 8 + "\u21b3 "
+KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
+STATUS_ORDER = ["In progress", "In review", "Blocked", "Merged", "Closed", "Handed back"]
+BUCKETS = ["Features", "Bugs", "Tests", "Other"]
+DEBUG = False
+
+
+def log(msg):
+    if DEBUG:
+        print(f"[debug] {msg}", file=sys.stderr)
+
+
+def die(msg):
+    sys.exit(f"daily-update: {msg}")
+
+
+# ---------------------------------------------------------------- window
+
+def default_window(now):
+    """10:00 local on the previous workday (Friday when run on Monday)."""
+    back = {0: 3, 6: 2}.get(now.weekday(), 1)  # Mon -> Fri, Sun -> Fri, else yesterday
+    return (now - timedelta(days=back)).replace(hour=10, minute=0, second=0, microsecond=0)
+
+
+# ---------------------------------------------------------------- Jira
+
+class Jira:
+    def __init__(self):
+        try:
+            email, token = os.environ["JIRA_USER_EMAIL"], os.environ["JIRA_API_TOKEN"]
+            self.base = os.environ["JIRA_BASE_URL"].rstrip("/")
+        except KeyError as e:
+            die(f"{e.args[0]} is not set (see README)")
+        self.auth = "Basic " + base64.b64encode(f"{email}:{token}".encode()).decode()
+        self.me = self.get("/rest/api/3/myself")["accountId"]
+
+    def _req(self, path, body=None):
+        req = urllib.request.Request(
+            self.base + path,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": self.auth, "Accept": "application/json",
+                     "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            die(f"Jira {e.code} on {path}: {e.read().decode()[:300]}")
+
+    def get(self, path):
+        return self._req(path)
+
+    def search(self, jql):
+        out, token = [], None
+        while True:
+            body = {"jql": jql, "maxResults": 100,
+                    "fields": ["summary", "status", "issuetype", "resolution", "assignee"]}
+            if token:
+                body["nextPageToken"] = token
+            data = self._req("/rest/api/3/search/jql", body)
+            out += data.get("issues", [])
+            token = data.get("nextPageToken")
+            if not token:
+                return out
+
+    def did_activity(self, key, since):
+        """True if the developer authored a changelog entry or comment in the window."""
+        total = self.get(f"/rest/api/3/issue/{key}/changelog?maxResults=1").get("total", 0)
+        start = max(0, total - 50)  # changelog is oldest-first: read the tail
+        for h in self.get(f"/rest/api/3/issue/{key}/changelog?startAt={start}&maxResults=50")["values"]:
+            if h["author"].get("accountId") == self.me and parse_ts(h["created"]) >= since:
+                return True
+        for c in self.get(f"/rest/api/3/issue/{key}/comment?orderBy=-created&maxResults=20")["comments"]:
+            if c["author"].get("accountId") == self.me and parse_ts(c["created"]) >= since:
+                return True
+        return False
+
+
+def parse_ts(s):
+    # Jira: 2026-12-17T10:11:12.345+0100 ; GitHub: 2026-12-17T09:11:12Z
+    s = s.replace("Z", "+00:00")
+    s = re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", s)
+    return datetime.fromisoformat(s)
+
+
+# ---------------------------------------------------------------- GitHub
+
+def gh(*args):
+    r = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if r.returncode:
+        die(f"gh {' '.join(args[:2])} failed: {r.stderr.strip()[:300]}")
+    return json.loads(r.stdout)
+
+
+def my_prs(since):
+    org = os.environ.get("DAILY_UPDATE_GH_ORG")
+    if not org:
+        die("DAILY_UPDATE_GH_ORG is not set (see README)")
+    found = gh("search", "prs", f"org:{org}", "--author", "@me",
+               "--updated", f">={since.astimezone(timezone.utc):%Y-%m-%d}",
+               "--json", "number,title,url,repository,updatedAt", "--limit", "50")
+    prs = []
+    for p in found:
+        if parse_ts(p["updatedAt"]) < since:
+            log(f"PR {p['url']} updated before window, dropped")
+            continue
+        d = gh("pr", "view", p["url"], "--json",
+               "number,title,url,state,isDraft,reviewDecision,mergedAt,headRefName")
+        prs.append(d)
+    return prs
+
+
+# ---------------------------------------------------------------- text
+
+IDENT_RE = re.compile(
+    r"(?<![`\w.])("
+    r"[A-Z][A-Z0-9_]+(?:\.[A-Za-z0-9_]+){2,}"          # FUN.GUIDANCE.ARRIVAL_PANEL.HIGH.001.Daichi
+    r"|[a-z]+(?:[A-Z][a-z0-9]+){3,}"                    # whenRequestingXThenYIsReturned
+    r")(?![`\w])")
+
+
+def clean_summary(s):
+    s = re.sub(r"^\s*(Flaky test|User reports?|Bug|Crash)\s*:\s*", "", s, flags=re.I)
+    s = re.sub(r"^\s*(\[[^\]]+\]\s*)+", "", s)
+    s = s.strip()
+    s = IDENT_RE.sub(r"`\1`", s)
+    return s[:1].upper() + s[1:] if s else s
+
+
+def pr_title_text(title):
+    return clean_summary(re.sub(r"^\w+(\([^)]*\))?!?:\s*", "", title))
+
+
+def pr_type(title):
+    m = re.match(r"^(\w+)(?:\([^)]*\))?!?:", title)
+    return m.group(1).lower() if m else ""
+
+
+def bucket_for_ticket(issue):
+    f = issue["fields"]
+    if f["summary"].lower().startswith("flaky test:"):
+        return "Tests"
+    t = f["issuetype"]["name"]
+    if t in ("New Feature", "Story"):
+        return "Features"
+    if t == "Bug":
+        return "Bugs"
+    return "Other"
+
+
+def bucket_for_pr(title):
+    return {"feat": "Features", "fix": "Bugs", "test": "Tests"}.get(pr_type(title), "Other")
+
+
+def md_key(key, base):
+    return f"[{key}]({base}/browse/{key})"
+
+
+def md_pr(pr):
+    return f"[#{pr['number']}]({pr['url']})"
+
+
+def status_for(issue, prs, jira_transitioned):
+    """Fixed-vocabulary status from facts only. Returns None if nothing reportable."""
+    if prs:
+        open_prs = [p for p in prs if p["state"] == "OPEN"]
+        if open_prs:
+            if all(p["isDraft"] for p in open_prs):
+                return "In progress"
+            return "In review"
+        if any(p["state"] == "MERGED" for p in prs):
+            return "Merged"
+        return "Closed"
+    if issue is None:
+        return None
+    f = issue["fields"]
+    cat = f["status"]["statusCategory"]["key"] if "statusCategory" in f["status"] else ""
+    if cat == "done":
+        return "Closed"
+    if f.get("assignee") is None and jira_transitioned:
+        return "Handed back"
+    return "In progress"
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    global DEBUG
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--since", help='window start, local time "YYYY-MM-DD HH:MM"')
+    ap.add_argument("--no-copy", action="store_true")
+    ap.add_argument("--debug", action="store_true")
+    args = ap.parse_args()
+    DEBUG = args.debug
+
+    now = datetime.now().astimezone()
+    since = (datetime.strptime(args.since, "%Y-%m-%d %H:%M").astimezone()
+             if args.since else default_window(now))
+    print(f"window: {since:%Y-%m-%d %H:%M} -> now", file=sys.stderr)
+    jql_since = since.strftime("%Y/%m/%d %H:%M")
+
+    jira = Jira()
+    prs = my_prs(since)
+
+    # Tickets the developer transitioned (own work and triage duty).
+    transitioned = {i["key"]: i for i in jira.search(
+        f'status CHANGED BY currentUser() AFTER "{jql_since}"')}
+    touched = {i["key"]: i for i in jira.search(
+        f'assignee = currentUser() AND updated >= "{jql_since}"')}
+
+    prs_by_key, orphan_prs = {}, []
+    for p in prs:
+        keys = KEY_RE.findall(p["title"]) or KEY_RE.findall(p["headRefName"])
+        if keys:
+            prs_by_key.setdefault(keys[0], []).append(p)
+        else:
+            orphan_prs.append(p)
+
+    missing = [k for k in prs_by_key if k not in transitioned and k not in touched]
+    extra = {i["key"]: i for i in jira.search(f"key in ({','.join(missing)})")} if missing else {}
+
+    # Candidate tickets and the keep/drop rule from the skill.
+    candidates = {}
+    for k, i in {**touched, **extra, **transitioned}.items():
+        own_pr = k in prs_by_key
+        if k in transitioned or own_pr:
+            candidates[k] = i
+        elif jira.did_activity(k, since):
+            candidates[k] = i
+        else:
+            log(f"{k} dropped: window activity was not yours")
+
+    # Triage duty: tickets transitioned but not assigned to me and with no PR.
+    triage = {k: i for k, i in candidates.items()
+              if k in transitioned and k not in prs_by_key
+              and (i["fields"].get("assignee") or {}).get("accountId") != jira.me}
+    if len(triage) < 3:
+        triage = {}
+    for k in triage:
+        del candidates[k]
+
+    rows = {b: [] for b in BUCKETS}  # bucket -> [(status, text)]
+    for k, i in candidates.items():
+        kprs = prs_by_key.get(k, [])
+        st = status_for(i, kprs, k in transitioned)
+        if st is None:
+            continue
+        pr_part = f" ({', '.join(md_pr(p) for p in kprs)})" if kprs else ""
+        extra_note = ""
+        if st == "Closed" and not kprs:
+            res = (i["fields"].get("resolution") or {}).get("name")
+            extra_note = f" [{res}]" if res and res not in ("Done", "Fixed") else ""
+        text = f"{md_key(k, jira.base)} — {clean_summary(i['fields']['summary'])}{pr_part}"
+        rows[bucket_for_ticket(i)].append((st, text, extra_note))
+    for p in orphan_prs:
+        st = status_for(None, [p], False)
+        rows[bucket_for_pr(p["title"])].append(
+            (st, f"{md_pr(p)} — {pr_title_text(p['title'])}", ""))
+
+    if triage:
+        by_status = {}
+        for k, i in triage.items():
+            by_status.setdefault(i["fields"]["status"]["name"], []).append(k)
+        parts = "; ".join(f"{s}: {', '.join(sorted(ks))}" for s, ks in sorted(by_status.items()))
+        rows["Other"].append(("Other", f"Triage duty — {parts}", ""))
+
+    lines, total = [], 0
+    for b in BUCKETS:
+        items = rows[b]
+        if not items:
+            continue
+        total += len(items)
+        lines.append(f"**{b} ({len(items)})**")
+        items.sort(key=lambda r: STATUS_ORDER.index(r[0]) if r[0] in STATUS_ORDER else 99)
+        for st, text, note in items:
+            label = "" if st == "Other" else f"**{st}** · "
+            lines.append(f"{BULLET}{label}{text}{note}")
+        lines.append("")
+
+    if not total:
+        print("Nothing to report in this window.", file=sys.stderr)
+        return
+    out = "\n".join(lines).rstrip() + "\n"
+    print(out)
+
+    if not args.no_copy and sys.platform == "darwin":
+        subprocess.run(["pbcopy"], input=out.encode(), check=True)
+        print(f"{total} item(s) copied to the clipboard.", file=sys.stderr)
+    print("Review before pasting: add Blocked/duty/absence by hand, and check any "
+          "[Resolution] tag on a Closed line (turn it into a <=6-word reason).", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
